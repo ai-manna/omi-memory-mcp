@@ -11,7 +11,7 @@ A self-hosted, single-user Cloudflare Worker that exposes a scoped [Omi Develope
 - Read and search memories and conversation summaries.
 - Read action items, daily summaries, goals and the generated profile.
 - Optionally retrieve a specific conversation's transcript with bounded pagination.
-- Create private, source-tagged memories; update bridge-created private records with a matching current value.
+- Create private source-tagged events and current facts; preserve immutable revisions and resolve current state with a shared write coordinator.
 - Check API scopes and read endpoint health without returning API keys or account data.
 - No delete tool, no automatic conversation uploads, no scheduled synchronization.
 
@@ -49,23 +49,23 @@ In an MCP client that accepts explicit headers, use `Authorization: Bearer <YOUR
 
 ### 4. Verify
 
-Call `get_connection_status` first. A successful authenticated key probe, successful read probes, and `memory_write_scope: true` indicate that your Omi key can access the documented API. They do not prove that a real write has succeeded. Create a clearly labeled, non-sensitive private test memory and read it back before using actual data.
+Call `get_connection_status` first. A successful authenticated key probe, successful read probes, and `memory_write_scope: true` indicate that your Omi key can access the documented API. They do not prove that a real write has succeeded. Create a clearly labeled, non-sensitive private current test fact using `sync_memory`, then revise with exact returned content and read history before using actual data.
 
-Omi can normalize newly created memory text and reuse cached list results for a short time. Use the actual returned/current text as `expected_content` for updates. Confirm that the memory is private and tagged before editing. Search/read results can lag briefly; inspect the record before retrying an uncertain write.
+Omi can normalize newly created memory text and reuse cached list results for a short time. Use the actual returned/current text as `expected_content` for updates. Confirm private visibility and the current ID. A revision returns a new ID, preserves the old record, and requires source and evidence. Search/read results can lag briefly; inspect the record before retrying an uncertain write.
 
 A 401 from an unauthenticated Worker request is expected. HTTP 503 means its access-token configuration is missing, invalid or too short. An Omi 403 with `developer_memory_access_not_ready` indicates the upstream account must be provisioned; changing the token will not resolve that gate. See [Omi memory API docs](https://docs.omi.me/doc/developer/api/memories).
 
 ## Architecture
 
 ```text
-MCP client -> HTTPS + separate access token -> your Worker -> HTTPS + Omi Developer key -> Omi
+MCP client -> HTTPS + access token -> Worker -> SQLite Durable Object -> Omi Developer API
 ```
 
-The Developer key stays in encrypted Worker secrets. Tool results go back to the authenticated MCP client. There are no hardcoded user accounts, deployed service URLs, API key values, or stored conversation records in the repository.
+The Developer key stays in encrypted Worker secrets. The coordinator stores IDs, hashes and revision metadata, not raw memory bodies. See [Multi-agent memory sync](MEMORY_SYNC.md) for the protocol, limitations, migration steps and reusable skill. Tool results go back to the authenticated MCP client. There are no hardcoded user accounts, deployed service URLs, API key values, or stored conversation records in the repository.
 
 ## Security and limitations
 
-This is an individually operated bridge, not a production-ready multi-user service. Possession of the access token grants access to the tools and the Omi account configured on that Worker. Use a unique Worker per account, keep the token private, rotate it on compromise, and consider rate limiting and access controls. The Worker does not enforce independent per-client or per-field permissions. Caller-side instructions are not a security boundary. See [SECURITY.md](SECURITY.md).
+This is an individually operated bridge, not a production-ready multi-user service. Possession of the access token grants access to the tools and the Omi account configured on that Worker. Use a unique Worker per account, keep the token private, rotate it on compromise, and consider rate limiting and access controls. The Worker serializes mutations and enforces revision rules but does not authenticate independent source labels or provide per-client/field permissions. Caller-side instructions are not a security boundary. See [SECURITY.md](SECURITY.md).
 
 Tests run offline using synthetic credentials and mocked Omi responses. No test calls a real Omi account.
 

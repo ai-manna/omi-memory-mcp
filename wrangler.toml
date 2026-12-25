@@ -6,3 +6,11 @@ preview_urls = false
 
 [observability]
 enabled = false
+
+[[durable_objects.bindings]]
+name = "MEMORY_COORDINATOR"
+class_name = "MemoryCoordinator"
+
+[exports.MemoryCoordinator]
+type = "durable-object"
+storage = "sqlite"
