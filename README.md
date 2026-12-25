@@ -1,5 +1,7 @@
 # Omi Memory MCP
 
+A Manna Labs project.
+
 A self-hosted, single-user Cloudflare Worker that exposes a scoped [Omi Developer API](https://docs.omi.me/doc/developer/api/overview) integration over [Model Context Protocol](https://modelcontextprotocol.io/). Use it to share relevant memory and conversation context between MCP-capable AI tools, including Composio.
 
 **Each user deploys their own Worker and supplies their own credentials.** This repository contains code, not a shared server or an Omi account. It is an independent project, not an official Omi or Cloudflare product.
@@ -26,7 +28,7 @@ Generate a separate random access token for your Worker, e.g. `openssl rand -hex
 Use Node.js 22 or later and a Cloudflare account.
 
 ```sh
-git clone https://github.com/benjaminhpang/omi-memory-mcp.git
+git clone https://github.com/ai-manna/omi-memory-mcp.git
 cd omi-memory-mcp
 npm test
 npx wrangler@latest login
