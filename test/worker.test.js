@@ -139,3 +139,89 @@ test('upstream normalization can exceed 500 chars; exact prior text still allows
   const b=await call('sync_memory',{mode:'current',topic_key:'test.normalization',memory_id:a.memory.id,expected_content:a.memory.content,content:'short new input',source:'chatgpt',effective_at:'2026-01-02',evidence:'verified'});
   assert.equal(b.status,'updated');assert.equal(b.previous_memory_id,a.memory.id);
 });
+
+test('long logical memory splits, rehydrates from part search hit, and preserves revision history',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],writes=0,patches=0;
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    const url=new URL(u);
+    if(o.method==='GET'){
+      if(url.pathname.endsWith('/search'))return Response.json({memories:rows.filter(r=>r.tags.includes('chunk:2/3')).map(({id,content})=>({id,content}))});
+      return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+    }
+    if(o.method==='POST'){const body=JSON.parse(o.body);assert.ok(body.content.length<=500);assert.equal(body.visibility,'private');const v={...body,id:'long'+(++writes)};rows.unshift(v);return Response.json(v)}
+    if(o.method==='PATCH'){patches++;throw Error('must not mutate Omi records')}
+    throw Error('unexpected');
+  });
+  const text='A useful test observation with several words and numbers 12345. '.repeat(20).trim();
+  const a=await call('sync_memory',{mode:'current',topic_key:'test.long',content:text,source:'chatgpt',effective_at:'2026-01-01',evidence:'verified',category:'manual'});
+  assert.equal(a.status,'created');assert.equal(a.memory.part_count,3);assert.equal(a.memory.content.replace(/\s+/g,' '),text.replace(/\s+/g,' '));assert.equal(writes,3);
+  const list=await call('get_memories',{limit:25});assert.equal(list.memories.length,1);assert.equal(list.memories[0].id,a.memory.id);
+  const found=await call('search_memories',{query:'test',limit:5});assert.equal(found.memories.length,1);assert.equal(found.memories[0].id,a.memory.id);assert.equal(found.memories[0].content,a.memory.content);
+  const b=await call('sync_memory',{mode:'current',topic_key:'test.long',memory_id:a.memory.id,expected_content:a.memory.content,content:'A short replacement',source:'grokbot',effective_at:'2026-01-02',evidence:'verified'});
+  assert.equal(b.status,'updated');assert.equal(patches,0);
+  const h=await call('get_memory_history',{topic_key:'test.long'});assert.equal(h.current.id,b.memory.id);assert.equal(h.history.length,2);assert.equal(h.history[0].content,a.memory.content);assert.equal(h.history[0].memory_state,'superseded');
+});
+
+test('rate-limited partial logical memory is hidden, cooldown enforced, and identical retry resumes only missing parts',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],writes=0,attempts=0;let now=Date.now();t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+    if(o.method==='POST'){attempts++;const p=JSON.parse(o.body);if(attempts===2)return Response.json({error:'rate limit'},{status:429,headers:{'Retry-After':'60'}});const v={...p,id:'resume'+(++writes)};rows.unshift(v);return Response.json(v);}
+    throw Error('unexpected');
+  });
+  const content='Rate limit test sentence with useful words. '.repeat(26).trim();
+  const a={mode:'current',topic_key:'test.resume',content,source:'chatgpt',effective_at:'2026-01-01',evidence:'verified',category:'manual'};
+  assert.match((await call('sync_memory',a)).error,/HTTP 429/);assert.equal(writes,1);
+  const initial=await call('get_memories',{limit:25});assert.equal(initial.memories.length,0);assert.ok(initial.pending_parts_omitted);
+  assert.match((await call('sync_memory',a)).error,/rate-limited/i);assert.equal(attempts,2);
+  now+=61000;
+  const b=await call('sync_memory',a);assert.equal(b.status,'created');assert.equal(b.memory.part_count,3);assert.equal(writes,3);assert.equal(attempts,4);
+  const h=await call('get_memory_history',{topic_key:'test.resume'});assert.equal(h.current.id,b.memory.id);
+});
+
+test('ambiguous mid-group write never publishes or overwrites previous logical state',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],attempts=0,writes=0;
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+    if(o.method==='POST'){attempts++;if(attempts===3)return Response.json({error:'unknown'},{status:500});const v={...JSON.parse(o.body),id:'partial'+(++writes)};rows.unshift(v);return Response.json(v);}
+    throw Error('unexpected');
+  });
+  const a=await call('sync_memory',{mode:'current',topic_key:'test.partial',content:'prior current',source:'chatgpt',effective_at:'2026-01-01',evidence:'verified'});
+  const p={mode:'current',topic_key:'test.partial',memory_id:a.memory.id,expected_content:a.memory.content,content:'New long note with useful detail. '.repeat(35).trim(),source:'chatgpt',effective_at:'2026-01-02',evidence:'verified'};
+  assert.match((await call('sync_memory',p)).error,/HTTP 500/);
+  const h=await call('get_memory_history',{topic_key:'test.partial'});assert.equal(h.current.id,a.memory.id);
+  assert.match((await call('sync_memory',p)).error,/uncertain/);assert.equal(attempts,3);
+  const r=await call('get_memories',{limit:25});assert.equal(r.memories.length,1);assert.equal(r.memories[0].id,a.memory.id);
+});
+
+test('known pre-upgrade 429 can be resumed only with operator fingerprint and elapsed cooldown',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],writes=0,now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+    if(o.method==='POST'){const v={...JSON.parse(o.body),id:'recovery'+(++writes)};rows.unshift(v);return Response.json(v);}
+    throw Error('unexpected');
+  });
+  const a={mode:'current',topic_key:'test.old429',content:'Definitive 429 test only',source:'chatgpt',effective_at:'2026-01-01',evidence:'verified',category:'manual'};
+  const f=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['current',a.topic_key,'',a.content,'']))))).map(b=>b.toString(16).padStart(2,'0')).join('');
+  ledger.set('op:'+f,{state:'pending',at:new Date(now-120000).toISOString(),old:null});ledger.set('pending:topic:'+a.topic_key,f);
+  env.MEMORY_LEGACY_429_RECOVERY=JSON.stringify({[f]:new Date(now+86400000).toISOString()});
+  assert.match((await call('sync_memory',a)).error,/legacy write/);assert.equal(writes,0);
+  now+=15*60*1000;
+  const v=await call('sync_memory',a);assert.equal(v.status,'created');assert.equal(writes,1);
+  delete env.MEMORY_LEGACY_429_RECOVERY;
+});
+
+test('maximum logical length, multi-byte splitting, and full-input secret detection',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],writes=0;
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+    if(o.method==='POST'){const p=JSON.parse(o.body);assert.ok(p.content.length<=500);const v={...p,id:'unicode'+(++writes)};rows.unshift(v);return Response.json(v);}
+    throw Error('unexpected');
+  });
+  const a=await call('save_memory',{source:'chatgpt',content:'測試🐶 '.repeat(300).trim()});assert.equal(a.status,'created');assert.ok(a.memory.part_count>1);
+  const before=writes;
+  assert.match((await call('save_memory',{source:'chatgpt',content:'x'.repeat(4001)})).error,/4000/);
+  assert.match((await call('save_memory',{source:'chatgpt',content:'safe words '.repeat(50)+'password: EXAMPLE123456'})).error,/credential/);
+  assert.equal(writes,before);
+});

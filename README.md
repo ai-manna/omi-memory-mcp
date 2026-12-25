@@ -11,7 +11,7 @@ A self-hosted, single-user Cloudflare Worker that exposes a scoped [Omi Develope
 - Read and search memories and conversation summaries.
 - Read action items, daily summaries, goals and the generated profile.
 - Optionally retrieve a specific conversation's transcript with bounded pagination.
-- Create private source-tagged events and current facts; preserve immutable revisions and resolve current state with a shared write coordinator.
+- Create private source-tagged logical memories up to 4,000 characters, transparently split/reassembled across Omi records; preserve immutable revisions and resolve current state with a shared write coordinator.
 - Check API scopes and read endpoint health without returning API keys or account data.
 - No delete tool, no automatic conversation uploads, no scheduled synchronization.
 
@@ -51,7 +51,7 @@ In an MCP client that accepts explicit headers, use `Authorization: Bearer <YOUR
 
 Call `get_connection_status` first. A successful authenticated key probe, successful read probes, and `memory_write_scope: true` indicate that your Omi key can access the documented API. They do not prove that a real write has succeeded. Create a clearly labeled, non-sensitive private current test fact using `sync_memory`, then revise with exact returned content and read history before using actual data.
 
-Omi can normalize newly created memory text and reuse cached list results for a short time. Use the actual returned/current text as `expected_content` for updates. Confirm private visibility and the current ID. A revision returns a new ID, preserves the old record, and requires source and evidence. Search/read results can lag briefly; inspect the record before retrying an uncertain write.
+Omi can normalize newly created memory text and reuse cached list results for a short time. Use the actual returned/current text as `expected_content` for updates. Confirm private visibility and the current ID. A revision returns a new logical ID, preserves the old record, and requires source and evidence. Submit long notes as one logical input: the bridge handles splitting; incomplete groups do not become current. Search/read results can lag briefly; inspect the record before retrying an uncertain write.
 
 A 401 from an unauthenticated Worker request is expected. HTTP 503 means its access-token configuration is missing, invalid or too short. An Omi 403 with `developer_memory_access_not_ready` indicates the upstream account must be provisioned; changing the token will not resolve that gate. See [Omi memory API docs](https://docs.omi.me/doc/developer/api/memories).
 
