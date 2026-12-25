@@ -126,3 +126,16 @@ test('history hydrates a newly created revision absent from default feed using c
   assert.equal(history.current.id,b.memory.id);
   assert.deepEqual(history.history.map(x=>x.memory_state),['superseded','current']);
 });
+
+test('upstream normalization can exceed 500 chars; exact prior text still allows revision',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],writes=0;
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+    if(o.method==='POST'){const p=JSON.parse(o.body);const v={...p,content:writes===0?'x'.repeat(550):p.content,id:'normalized'+(++writes)};rows.unshift(v);return Response.json(v)}
+    throw Error('unexpected');
+  });
+  const a=await call('sync_memory',{mode:'current',topic_key:'test.normalization',content:'short input',source:'chatgpt',effective_at:'2026-01-01',evidence:'verified'});
+  assert.equal(a.memory.content.length,550);
+  const b=await call('sync_memory',{mode:'current',topic_key:'test.normalization',memory_id:a.memory.id,expected_content:a.memory.content,content:'short new input',source:'chatgpt',effective_at:'2026-01-02',evidence:'verified'});
+  assert.equal(b.status,'updated');assert.equal(b.previous_memory_id,a.memory.id);
+});
