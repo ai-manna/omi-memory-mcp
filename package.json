@@ -1,0 +1,12 @@
+{
+  "name": "omi-memory-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/worker.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

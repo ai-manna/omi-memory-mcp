@@ -1,2 +1,72 @@
-# omi-memory-mcp
-Self-hosted, authenticated Cloudflare Worker MCP bridge for Omi memories, conversations, and guarded memory writes.
+# Omi Memory MCP
+
+A self-hosted, single-user Cloudflare Worker that exposes a scoped [Omi Developer API](https://docs.omi.me/doc/developer/api/overview) integration over [Model Context Protocol](https://modelcontextprotocol.io/). Use it to share relevant memory and conversation context between MCP-capable AI tools, including Composio.
+
+**Each user deploys their own Worker and supplies their own credentials.** This repository contains code, not a shared server or an Omi account. It is an independent project, not an official Omi or Cloudflare product.
+
+## Capabilities
+
+- Read and search memories and conversation summaries.
+- Read action items, daily summaries, goals and the generated profile.
+- Optionally retrieve a specific conversation's transcript with bounded pagination.
+- Create private, source-tagged memories; update bridge-created private records with a matching current value.
+- Check API scopes and read endpoint health without returning API keys or account data.
+- No delete tool, no automatic conversation uploads, no scheduled synchronization.
+
+## Setup
+
+### 1. Prepare credentials
+
+Create an Omi Developer API key at [app.omi.me/developers](https://app.omi.me/developers). For the full set of implemented tools, use the least-privilege scopes `memories:read`, `memories:write`, `conversations:read`, `action_items:read`, and `goals:read` (other upstream reads may depend on account features). You do not need an Omi MCP key. Choose read-only scopes if you do not need write access.
+
+Generate a separate random access token for your Worker, e.g. `openssl rand -hex 32`. A password manager or OS cryptographic random generator is suitable as well. Use a high-entropy 64-character hex token and save both credentials privately. Never commit them.
+
+### 2. Deploy your Worker
+
+Use Node.js 22 or later and a Cloudflare account.
+
+```sh
+git clone https://github.com/benjaminhpang/omi-memory-mcp.git
+cd omi-memory-mcp
+npm test
+npx wrangler@latest login
+npx wrangler@latest deploy
+npx wrangler@latest secret put MCP_ACCESS_TOKEN
+npx wrangler@latest secret put OMI_DEVELOPER_KEY
+```
+
+Wrangler will prompt for each value; use the **raw** key in each prompt. See [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/) for dashboard setup and key rotation. Until the access token is configured, the service fails closed. Configure your own Worker name if desired. Keep preview URLs and logs disabled unless needed for limited diagnostics.
+
+Your server URL is `https://<worker-name>.<your-workers-subdomain>.workers.dev/mcp`. Do not use another person's deployed endpoint or share a token.
+
+### 3. Connect to Composio or another MCP client
+
+Add a custom remote MCP server (Streamable HTTP) with the URL above. Use API-key authentication with header `Authorization` and value template `Bearer {{generic_api_key}}` in [Composio's Custom MCP configuration](https://docs.composio.dev/docs/extending-sessions/custom-mcp). Enter your **Worker access token** (not the Omi Developer API key) as the raw connected account API key. Restrict the toolkit/connection to your personal project; check Composio's access controls before sharing any project.
+
+In an MCP client that accepts explicit headers, use `Authorization: Bearer <YOUR_WORKER_ACCESS_TOKEN>` and the same endpoint. The Worker returns JSON responses over HTTP POST; authenticated GET requests receive 405 because standalone SSE streams are not offered.
+
+### 4. Verify
+
+Call `get_connection_status` first. A successful authenticated key probe, successful read probes, and `memory_write_scope: true` indicate that your Omi key can access the documented API. They do not prove that a real write has succeeded. Create a clearly labeled, non-sensitive private test memory and read it back before using actual data.
+
+Omi can normalize newly created memory text and reuse cached list results for a short time. Use the actual returned/current text as `expected_content` for updates. Confirm that the memory is private and tagged before editing. Search/read results can lag briefly; inspect the record before retrying an uncertain write.
+
+A 401 from an unauthenticated Worker request is expected. HTTP 503 means its access-token configuration is missing, invalid or too short. An Omi 403 with `developer_memory_access_not_ready` indicates the upstream account must be provisioned; changing the token will not resolve that gate. See [Omi memory API docs](https://docs.omi.me/doc/developer/api/memories).
+
+## Architecture
+
+```text
+MCP client -> HTTPS + separate access token -> your Worker -> HTTPS + Omi Developer key -> Omi
+```
+
+The Developer key stays in encrypted Worker secrets. Tool results go back to the authenticated MCP client. There are no hardcoded user accounts, deployed service URLs, API key values, or stored conversation records in the repository.
+
+## Security and limitations
+
+This is an individually operated bridge, not a production-ready multi-user service. Possession of the access token grants access to the tools and the Omi account configured on that Worker. Use a unique Worker per account, keep the token private, rotate it on compromise, and consider rate limiting and access controls. The Worker does not enforce independent per-client or per-field permissions. Caller-side instructions are not a security boundary. See [SECURITY.md](SECURITY.md).
+
+Tests run offline using synthetic credentials and mocked Omi responses. No test calls a real Omi account.
+
+## License
+
+MIT (see [LICENSE](LICENSE)).
