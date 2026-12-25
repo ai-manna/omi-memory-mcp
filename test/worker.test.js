@@ -111,3 +111,18 @@ test('reject upstream redirect without following it', async(t)=>{
   const w=await call('save_memory',{content:'mock',source:'chatgpt'});
   assert.match(w.error,/HTTP 307/);
 });
+
+test('history hydrates a newly created revision absent from default feed using category list',async(t)=>{
+  ledger=bindCoordinator(env);let rows=[],writes=0;
+  t.mock.method(globalThis,'fetch',async(u,o)=>{
+    const url=new URL(u);
+    if(o.method==='GET')return Response.json(url.searchParams.has('categories')?rows:rows.filter(r=>r.id!=='hyd2'),{headers:{'X-Omi-Has-More':'false'}});
+    if(o.method==='POST'){const v={...JSON.parse(o.body),id:'hyd'+(++writes)};rows.unshift(v);return Response.json(v)}
+    throw Error('unexpected');
+  });
+  const a=await call('sync_memory',{mode:'current',topic_key:'test.hydration',content:'prior',source:'chatgpt',effective_at:'2026-01-01',evidence:'verified',category:'manual'});
+  const b=await call('sync_memory',{mode:'current',topic_key:'test.hydration',memory_id:a.memory.id,expected_content:a.memory.content,content:'current',source:'chatgpt',effective_at:'2026-01-02',evidence:'verified'});
+  const history=await call('get_memory_history',{topic_key:'test.hydration'});
+  assert.equal(history.current.id,b.memory.id);
+  assert.deepEqual(history.history.map(x=>x.memory_state),['superseded','current']);
+});
