@@ -14,3 +14,9 @@ class_name = "MemoryCoordinator"
 [exports.MemoryCoordinator]
 type = "durable-object"
 storage = "sqlite"
+
+# Optional dedicated private database. Replace the ID in local deployment config.
+# [[d1_databases]]
+# binding = "MEMORY_DB"
+# database_name = "omi-memory-mirror"
+# database_id = "REPLACE_WITH_YOUR_D1_ID"

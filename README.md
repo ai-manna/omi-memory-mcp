@@ -13,7 +13,7 @@ A self-hosted, single-user Cloudflare Worker that exposes a scoped [Omi Develope
 - Optionally retrieve a specific conversation's transcript with bounded pagination.
 - Create private source-tagged logical memories up to 4,000 characters, transparently split/reassembled across Omi records; preserve immutable revisions and resolve current state with a shared write coordinator.
 - Check API scopes and read endpoint health without returning API keys or account data.
-- No delete tool, no automatic conversation uploads, no scheduled synchronization.
+- No delete tool, no automatic conversation uploads, optional scheduled D1 reconciliation.
 
 ## Setup
 
@@ -61,14 +61,25 @@ A 401 from an unauthenticated Worker request is expected. HTTP 503 means its acc
 MCP client -> HTTPS + access token -> Worker -> SQLite Durable Object -> Omi Developer API
 ```
 
-The Developer key stays in encrypted Worker secrets. The coordinator stores IDs, hashes and revision metadata, not raw memory bodies. See [Multi-agent memory sync](MEMORY_SYNC.md) for the protocol, limitations, migration steps and reusable skill. Tool results go back to the authenticated MCP client. There are no hardcoded user accounts, deployed service URLs, API key values, or stored conversation records in the repository.
+The Developer key stays in encrypted Worker secrets. The coordinator persists revision metadata and temporary queued payloads. Optional D1 storage holds searchable private bridge notes. See [Multi-agent memory sync](MEMORY_SYNC.md) for the protocol, limitations, migration steps and reusable skill. Tool results go back to the authenticated MCP client. There are no hardcoded user accounts, deployed service URLs, API key values, or stored conversation records in the repository.
 
 ## Security and limitations
 
-This is an individually operated bridge, not a production-ready multi-user service. Possession of the access token grants access to the tools and the Omi account configured on that Worker. Use a unique Worker per account, keep the token private, rotate it on compromise, and consider rate limiting and access controls. The Worker serializes mutations and enforces revision rules but does not authenticate independent source labels or provide per-client/field permissions. Caller-side instructions are not a security boundary. See [SECURITY.md](SECURITY.md).
+This is an individually operated bridge, not a production-ready multi-user service. Possession of the access token grants access to the tools and the Omi account configured on that Worker. Use a unique Worker per account, keep the token private, rotate it on compromise, and consider additional per-client quotas and access controls. The Worker serializes mutations and enforces revision rules but does not authenticate independent source labels or provide per-client/field permissions. Caller-side instructions are not a security boundary. See [SECURITY.md](SECURITY.md).
 
 Tests run offline using synthetic credentials and mocked Omi responses. No test calls a real Omi account.
 
 ## License
 
 MIT (see [LICENSE](LICENSE)).
+
+## v5 operations
+
+Run `npm test` on Node 22.13+ or Node 24. Refresh tool discovery after deployment. Existing clients can read the usage snapshot on `get_memories` and query D1 with `search_memories` using the prefix `mirror:`.
+
+- `get_api_usage` reports bridge-local rolling budgets, cache hits, pending jobs and the latest 64 outcomes. Timestamps are Unix milliseconds. Other clients that bypass this Worker can consume additional quota. Keep one coordinator per account. Memory reads and single writes each have 108 calls/hour, with 24 creates/minute, 12 separate batch calls/hour, 54 conversation reads/hour including at most 22 transcript reads, and 100 other reads/hour. Upstream throttling takes precedence.
+- Repeated identical memory searches and lists use a 30-second in-process cache of up to 32 bounded responses. Writes invalidate it. Revision checks still read Omi.
+- `sync_events` accepts 1–8 event objects under `events`. They share an upstream scan and have independent outcomes. A new multipart note with distinct chunks uses one native batch. Never replay an entire group after a partial failure.
+- A queued response is pending. Follow its job ID in `get_api_usage`. Only safe throttling failures are automatically rescheduled. The queue holds up to 64 jobs with 8 retry attempts and a 24-hour retry window. Reconcile needs_review outcomes manually. No automatic replay following uncertain delivery.
+- Optional D1 setup: create a private database with Wrangler and use its returned ID in the commented binding in wrangler.toml. Keep database IDs deployment-specific. The authenticated coordinator creates the table on first use. It incrementally writes through completed notes, removes superseded records and reconciles every six hours after the first coordinator call. Full scans are bounded to 20 pages of 25 records. Incomplete scans do not prune the index. Failed refreshes retry after at least 30 minutes.
+- `search_memory_mirror` performs case-insensitive literal keyword matching (up to 10 terms) on private bridge memories. It omits entries older than 24 hours since indexing. This snapshot does not include raw recordings, conversations, unrelated Omi notes or superseded revisions. Search can fall back to D1 on upstream throttling. Check Omi for authoritative state.

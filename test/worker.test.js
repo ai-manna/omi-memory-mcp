@@ -30,7 +30,7 @@ test('MCP initialize and authenticated discovery expose 15 tools, no delete', as
   const init=await (await request('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'test',version:'1'}})).json();
   assert.equal(init.result.protocolVersion,'2025-11-25');
   const list=await (await request('tools/list')).json();
-  assert.equal(list.result.tools.length,15);
+  assert.equal(list.result.tools.length,18);
   assert.ok(!list.result.tools.some(t=>t.name.includes('delete')));
 });
 
@@ -224,4 +224,108 @@ test('maximum logical length, multi-byte splitting, and full-input secret detect
   assert.match((await call('save_memory',{source:'chatgpt',content:'x'.repeat(4001)})).error,/4000/);
   assert.match((await call('save_memory',{source:'chatgpt',content:'safe words '.repeat(50)+'password: EXAMPLE123456'})).error,/credential/);
   assert.equal(writes,before);
+});
+
+test('shared rolling read budget survives multiple callers',async t=>{
+ const map=bindCoordinator(env);
+ let count=0;
+ t.mock.method(globalThis,'fetch',async()=>{count++;return Response.json([])});
+ map.set('traffic',{memoryRead:{hits:Array(107).fill(Date.now())}});
+ const pair=await Promise.all([call('get_memories',{limit:1}),call('get_memories',{limit:2})]);
+ assert.equal(count,1);assert.match(pair[1].error,/budget paused/);
+});
+
+test('private warm cache avoids duplicate reads and expires',async t=>{
+ bindCoordinator(env);let count=0,now=Date.now();
+ t.mock.method(Date,'now',()=>now);
+ t.mock.method(globalThis,'fetch',async()=>{count++;return Response.json([])});
+ await call('get_memories');await call('get_memories');assert.equal(count,1);
+ now+=31000;await call('get_memories');assert.equal(count,2);
+});
+
+function durable(){
+ const m=new Map();let alarm;
+ const storage={get:async k=>structuredClone(m.get(k)),put:async(k,v)=>{
+ if(typeof k==='string')m.set(k,structuredClone(v));else for(const [a,b] of Object.entries(k))m.set(a,structuredClone(b))
+ },delete:async k=>m.delete(k),list:async({prefix})=>new Map([...m].filter(([k])=>k.startsWith(prefix))),
+ setAlarm:async n=>alarm=n,getAlarm:async()=>alarm};
+ const instance=()=>new MemoryCoordinator({storage},env);
+ const obj=instance();env.MEMORY_COORDINATOR={idFromName:n=>n,get:()=>obj};
+ return {instance,m,alarm:()=>alarm};
+}
+const event={mode:'event',content:'retry example',source:'chatgpt',effective_at:'2026-12-25',evidence:'verified'};
+test('DO alarm resumes a definite rejection after coordinator restart',async t=>{
+ let now=Date.now(),attempt=0;t.mock.method(Date,'now',()=>now);
+ const d=durable();
+ t.mock.method(globalThis,'fetch',async(u,o)=>o.method==='GET'?Response.json([]):
+ ++attempt===1?new Response('',{status:429,headers:{'Retry-After':'60'}}):Response.json({...JSON.parse(o.body),id:'ok1'}));
+ const a=await call('sync_memory',event);assert.equal(a.status,'queued');
+ assert.equal((await call('sync_memory',event)).job_id,a.job_id);
+ now=d.alarm()+1;await d.instance().alarm();
+ assert.equal(attempt,2);assert.equal(d.m.get('job-log')[0].status,'committed');
+});
+
+test('usage reports physical requests without disclosing bodies',async t=>{
+ durable();t.mock.method(globalThis,'fetch',async()=>Response.json([]));
+ await call('search_memories',{query:'never disclose'});
+ const result=await call('get_api_usage');
+ assert.equal(result.windows.memoryRead.remaining,107);
+ assert.ok(!JSON.stringify(result).includes('never disclose'));
+});
+
+test('two events share a scan and multipart content uses one batch',async t=>{
+ durable();let reads=0,writes=0;
+ t.mock.method(globalThis,'fetch',async(u,o)=>{
+   if(o.method==='GET'){reads++;return Response.json([])}
+   const b=JSON.parse(o.body);writes++;
+   if(u.endsWith('/batch'))return Response.json({memories:b.memories.map((m,i)=>({...m,id:'b'+i}))});
+   return Response.json({...b,id:'single'});
+ });
+ const r=await call('sync_events',{events:[event,{...event,content:'a'.repeat(480)+'b'.repeat(50)}]});
+ assert.ok(r.results,JSON.stringify(r));assert.deepEqual(r.results.map(x=>x.status),['created','created']);assert.equal(reads,1);assert.equal(writes,2);
+});
+
+import {DatabaseSync} from 'node:sqlite';
+function sqlite(){
+ const db=new DatabaseSync(':memory:');
+ return {prepare(sql){const st=db.prepare(sql);let a=[];
+ return {bind(...v){a=v;return this},run:()=>st.run(...a),all:()=>({results:st.all(...a)})}},
+ batch:ops=>ops.map(x=>x.run())};
+}
+test('D1 write-through and reconciliation preserve private search, exclude outsiders and prune deletions',async t=>{
+ env.MEMORY_DB=sqlite();t.after(()=>delete env.MEMORY_DB);
+ const d=durable();let rows=[],requests=0;
+ t.mock.method(globalThis,'fetch',async(u,o)=>{
+   requests++;if(o.method==='GET')return Response.json(rows);
+   const row={...JSON.parse(o.body),id:'local1'};rows.push(row);return Response.json(row)
+ });
+ const result=await call('sync_memory',event);
+ assert.equal(result.mirror,'synced');
+ const query=()=>call('search_memory_mirror',{query:'RETRY example'});
+ const n=requests;assert.equal((await call("search_memories",{query:"mirror:retry"})).memories.length,1);assert.equal((await query()).memories.length,1);assert.equal(requests,n);
+ rows=[{...rows[0],id:'unrelated',tags:[]}];
+ await d.instance().refresh();assert.equal((await query()).memories.length,0);
+});
+test('an offline mirror cannot turn a committed POST into a failed write',async t=>{
+ env.MEMORY_DB={prepare(){throw Error('database unavailable')}};t.after(()=>delete env.MEMORY_DB);
+ durable();t.mock.method(globalThis,'fetch',async(u,o)=>Response.json(o.method==='GET'?[]:{...JSON.parse(o.body),id:'ok'}));
+ const r=await call('sync_memory',event);assert.equal(r.status,'created');assert.equal(r.mirror,'pending');
+});
+
+test('an ambiguous native batch does not get an automatic retry',async t=>{
+ const d=durable();let posts=0;
+ t.mock.method(globalThis,'fetch',async(u,o)=>{
+   if(o.method==='GET')return Response.json([]);
+   posts++;throw Error('connection lost')
+ });
+ const a={...event,content:'a'.repeat(480)+'b'.repeat(123)};
+ assert.match((await call('sync_memory',a)).error,/unknown/);
+ assert.match((await call('sync_memory',a)).error,/Uncertain batch/);
+ assert.equal(posts,1);assert.equal(d.alarm(),undefined);
+});
+test('D1 withholds superseded records even when the mirror is stale',async t=>{
+ env.MEMORY_DB=sqlite();t.after(()=>delete env.MEMORY_DB);
+ const d=durable();t.mock.method(globalThis,'fetch',async(u,o)=>Response.json(o.method==='GET'?[]:{...JSON.parse(o.body),id:'old'}));
+ await call('sync_memory',event);d.m.set('next:old','new');
+ assert.deepEqual((await call('search_memory_mirror',{query:'retry'})).memories,[]);
 });
