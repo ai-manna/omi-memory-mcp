@@ -329,3 +329,97 @@ test('D1 withholds superseded records even when the mirror is stale',async t=>{
  await call('sync_memory',event);d.m.set('next:old','new');
  assert.deepEqual((await call('search_memory_mirror',{query:'retry'})).memories,[]);
 });
+
+function primarySetup(t){
+ env.MEMORY_DB=sqlite();env.MEMORY_PRIMARY="1";t.after(()=>{delete env.MEMORY_DB;delete env.MEMORY_PRIMARY;});
+ const d=durable();d.m.set('refreshed',Date.now());return d;
+}
+test('D1-first accepts, searches, lists and reads history with no upstream requests during cooldown',async t=>{
+ const d=primarySetup(t);let calls=0;
+ d.m.set('traffic',{memoryRead:{hits:Array(108).fill(Date.now())}});
+ t.mock.method(globalThis,'fetch',async()=>{calls++;throw Error('upstream unavailable')});
+ const a=await call('sync_memory',{mode:'current',topic_key:'test.primary',content:'Local pending blue lantern',source:'chatgpt',evidence:'user_confirmed',effective_at:'2026-12-25'});
+ assert.equal(a.status,'queued');assert.equal(a.local_committed,true);assert.equal(a.committed,false);assert.equal(a.memory.sync_status,'pending');assert.equal(calls,0);
+ const h=await call('get_memory_history',{topic_key:'test.primary'});assert.equal(h.current.id,a.memory.id);
+ const s=await call('search_memories',{query:'blue lantern'});assert.equal(s.memories[0].id,a.memory.id);
+ const m=await call('get_memories');assert.equal(m.memories[0].id,a.memory.id);
+ const live=await call('get_memories',{live:true});assert.match(live.error,/budget paused/);
+ assert.equal(calls,0);
+ assert.equal((await call('get_api_usage')).primary.pending[0].id,a.memory.id);
+});
+test('D1 journal provides stable ID and exact local text after normalized Omi commit; dependent queued revision maps upstream IDs',async t=>{
+ let now=Date.now(),calls=0,posts=0,rows=[];t.mock.method(Date,'now',()=>now);
+ const d=primarySetup(t);
+ t.mock.method(globalThis,'fetch',async(u,o)=>{
+   calls++;if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+   const v={...JSON.parse(o.body),content:'Normalized '+JSON.parse(o.body).content,id:'remote'+(++posts),created_at:new Date(now).toISOString()};
+   rows.unshift(v);return Response.json(v)
+ });
+ const a=await call('sync_memory',{mode:'current',topic_key:'test.localrevision',content:'Original local wording',source:'chatgpt',evidence:'user_confirmed',effective_at:'2026-12-25'});
+ assert.equal(a.status,'queued');assert.equal(calls,0);
+ now+=10;
+ const b=await call('sync_memory',{mode:'current',topic_key:'test.localrevision',memory_id:a.memory.id,expected_content:a.memory.content,content:'New local wording',source:'grokbot',evidence:'user_confirmed',effective_at:'2026-12-25T23:00:00Z'});
+ assert.equal(b.status,'queued');assert.equal(calls,0);
+ const stale=await call('update_memory',{memory_id:a.memory.id,expected_content:a.memory.content,content:'Stale revision',source:'claude',evidence:'user_confirmed'});assert.match(stale.error,/Stale/);
+ let h=await call('get_memory_history',{topic_key:'test.localrevision'});assert.equal(h.current.id,b.memory.id);assert.equal(h.history.length,2);assert.equal(h.history[0].memory_state,'superseded');
+ now=d.alarm()+1;await d.instance().alarm();assert.equal(posts,1);
+ now=d.alarm()+1;await d.instance().alarm();assert.equal(posts,2);
+ h=await call('get_memory_history',{topic_key:'test.localrevision'});assert.equal(h.current.id,b.memory.id);assert.equal(h.current.content,'New local wording');assert.equal(h.current.sync_status,'synced');assert.equal(h.current.omi_id,'remote2');
+ assert.equal((await call('search_memories',{query:'local wording'})).memories.length,1);
+ assert.equal((await call('get_memories')).memories.length,1);
+ assert.ok(rows[0].tags.includes('supersedes:remote1'));
+});
+test('D1 outbox persists on definite 429 and remains readable after restart; ambiguity never blind retries',async t=>{
+ let now=Date.now(),posts=0,rows=[];t.mock.method(Date,'now',()=>now);const d=primarySetup(t);
+ t.mock.method(globalThis,'fetch',async(u,o)=>{
+   if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});
+   if(++posts===1)return new Response('',{status:429,headers:{'Retry-After':'60'}});
+   throw Error('connection dropped; ambiguous outcome')
+ });
+ const a=await call('sync_memory',event);
+ assert.equal(a.local_committed,true);
+ now=d.alarm()+1;await d.instance().alarm();assert.equal(posts,1);
+ assert.equal((await call('get_memory_history',{memory_id:a.memory.id})).current.sync_status,'pending');
+ now=d.alarm()+1;await d.instance().alarm();assert.equal(posts,2);
+ assert.equal((await call('get_memory_history',{memory_id:a.memory.id})).current.sync_status,'needs_review');
+ now+=60000;await d.instance().alarm();assert.equal(posts,2);
+ assert.equal((await call('sync_memory',event)).status,'duplicate');
+});
+test('D1 primary retains exclusions, credential guard, and refuses unknown topic when snapshot is uninitialized',async t=>{
+ const d=primarySetup(t);env.MEMORY_EXCLUDED_TERMS='["excluded-topic"]';t.after(()=>delete env.MEMORY_EXCLUDED_TERMS);let writes=0;
+ t.mock.method(globalThis,'fetch',async()=>{writes++;throw Error('unexpected')});
+ assert.match((await call('save_memory',{content:'password: EXAMPLE123456',source:'chatgpt'})).error,/credential/);
+ assert.match((await call('save_memory',{content:'excluded-topic private note',source:'chatgpt'})).error,/excluded/);
+ d.m.delete('refreshed');
+ assert.match((await call('sync_memory',event)).error,/snapshot not ready/);
+ assert.equal(writes,0);
+});
+test('D1 primary adopts a pre-migration memory without overwriting its prior snapshot',async t=>{
+ const d=primarySetup(t);let rows=[],writes=0;
+ t.mock.method(globalThis,'fetch',async(u,o)=>{if(o.method==='GET')return Response.json(rows,{headers:{'X-Omi-Has-More':'false'}});const m={...JSON.parse(o.body),id:'remote'+(++writes),created_at:new Date().toISOString()};rows.unshift(m);return Response.json(m)});
+ // Seed via old mode first and then switch D1 primary on.
+ delete env.MEMORY_PRIMARY;
+ const a=await call('sync_memory',{mode:'current',topic_key:'test.legacy',content:'Old source text',source:'chatgpt',evidence:'user_confirmed',effective_at:'2026-12-25'});
+ assert.equal(a.status,'created');env.MEMORY_PRIMARY="1";
+ const b=await call('sync_memory',{mode:'current',topic_key:'test.legacy',memory_id:a.memory.id,expected_content:a.memory.content,content:'New source text',source:'chatgpt',evidence:'user_confirmed',effective_at:'2026-12-25T23:00:00Z'});
+ assert.equal(b.status,'queued');assert.equal(writes,1);
+ const h=await call('get_memory_history',{topic_key:'test.legacy'});assert.equal(h.current.id,b.memory.id);assert.equal(h.history[0].content,'Old source text');assert.equal(h.history[0].memory_state,'superseded');
+});
+
+test('primary batch returns individual accepted local records without a remote scan',async t=>{
+ primarySetup(t);let calls=0;t.mock.method(globalThis,'fetch',async()=>{calls++;throw Error('no upstream')});
+ const a=await call('sync_events',{events:[event,{...event,content:'A second independently accepted event'}]});
+ assert.equal(a.results.length,2);assert.ok(a.results.every(x=>x.local_committed===true&&x.status==='queued'));assert.equal(calls,0);
+ assert.equal((await call('get_memories')).memories.length,2);
+});
+test('primary D1 failure does not secretly fall back to upstream writes',async t=>{
+ const d=primarySetup(t);env.MEMORY_DB={prepare(){throw Error('D1 unavailable')}};let writes=0;
+ t.mock.method(globalThis,'fetch',async()=>{writes++;throw Error('unexpected upstream')});
+ assert.match((await call('sync_memory',event)).error,/D1 unavailable/);assert.equal(writes,0);
+});
+test('live list still retrieves unclassified native Omi records, without copying them into D1',async t=>{
+ primarySetup(t);let calls=0;
+ t.mock.method(globalThis,'fetch',async(u,o)=>{calls++;return Response.json([{id:'native-one',visibility:'private',content:'Native captured fact',tags:[]}],{headers:{'X-Omi-Has-More':'false'}})});
+ const local=await call('get_memories');assert.equal(local.memories.length,0);assert.equal(calls,0);
+ const live=await call('get_memories',{live:true});assert.equal(live.memories[0].id,'native-one');assert.equal(calls,1);
+});

@@ -37,3 +37,19 @@ Incomplete groups are not published as current or event records; prior current s
 A definitive upstream HTTP 429 leaves completed parts staged and records the Retry-After cooldown (or a conservative fallback). A queued result is pending. Do not retry queued jobs. Inspect get_api_usage and reconcile needs_review outcomes. Only retry a definitively rejected, unqueued request after its cooldown, preserving its exact arguments and source. Other ambiguous failures do not automatically retry. Interrupted writes may require reconciliation if Omi has not indexed the uncertain part. The optional private operator-only MEMORY_LEGACY_429_RECOVERY JSON map of exact operation SHA-256 fingerprints to ISO expiration times permits a specifically proven pre-v4.1 HTTP 429 to resume after at least 15 minutes and only if no matching record is found. Do not use it for uncertain network/server failures, never put recovery entries in public code, and remove them when resolved. The bridge does not bypass upstream rate limits or guarantee availability.
 
 Agent-facing "content" is one record; do not split manually. Keep memories useful and focused rather than padding them to the limit.
+
+
+## Primary D1 acceptance and eventual Omi synchronization
+
+When `MEMORY_PRIMARY=1`, use the existing stable tools exactly as before.
+A response containing `local_committed: true` and `status: queued` means
+D1 has committed a local memory. Read it from ordinary search, list, or history;
+do not retry. The stable D1 memory ID and exact original local text are the
+revision selectors. `omi_id` appears after remote synchronization.
+The local status is pending, synced, or needs_review. Review is not an
+automatic retry signal. Continue to preserve source, effective date, evidence,
+and prior revisions. Current data is the local bridge journal and bounded
+upstream snapshot; direct native Omi edits are not immediately incorporated.
+For explicit upstream verification use `live: true` (subject to real Omi
+limits), and use `get_api_usage` for queued/review status. Do not interpret
+a local accepted write as an Omi-confirmed write.

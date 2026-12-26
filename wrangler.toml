@@ -20,3 +20,7 @@ storage = "sqlite"
 # binding = "MEMORY_DB"
 # database_name = "omi-memory-mirror"
 # database_id = "REPLACE_WITH_YOUR_D1_ID"
+
+# After the private D1 mirror is initialized, opt into immediate local commits.
+# [vars]
+# MEMORY_PRIMARY = "1"

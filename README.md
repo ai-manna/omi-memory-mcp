@@ -83,3 +83,49 @@ Run `npm test` on Node 22.13+ or Node 24. Refresh tool discovery after deploymen
 - A queued response is pending. Follow its job ID in `get_api_usage`. Only safe throttling failures are automatically rescheduled. The queue holds up to 64 jobs with 8 retry attempts and a 24-hour retry window. Reconcile needs_review outcomes manually. No automatic replay following uncertain delivery.
 - Optional D1 setup: create a private database with Wrangler and use its returned ID in the commented binding in wrangler.toml. Keep database IDs deployment-specific. The authenticated coordinator creates the table on first use. It incrementally writes through completed notes, removes superseded records and reconciles every six hours after the first coordinator call. Full scans are bounded to 20 pages of 25 records. Incomplete scans do not prune the index. Failed refreshes retry after at least 30 minutes.
 - `search_memory_mirror` performs case-insensitive literal keyword matching (up to 10 terms) on private bridge memories. It omits entries older than 24 hours since indexing. This snapshot does not include raw recordings, conversations, unrelated Omi notes or superseded revisions. Search can fall back to D1 on upstream throttling. Check Omi for authoritative state.
+
+
+## D1-first shared memory (v6)
+
+Enable `MEMORY_PRIMARY=1` alongside the private `MEMORY_DB` D1 binding
+and the existing SQLite Durable Object coordinator. Keep the same private
+database, coordinator namespace and credentials. The bridge waits for an
+initial complete Omi snapshot before accepting unknown new facts. Schema
+migration is additive; the original mirror and revision ledger are retained.
+
+A successful `sync_memory` response with `local_committed: true` is durably
+accepted and immediately readable from D1. If `status: queued`, the Omi upload
+is pending, not failed or confirmed. The durable D1 outbox stores the validated
+request and local immutable revision in one transaction; the coordinator
+processes dependencies in order and maintains the stable local ID even when
+Omi normalizes the wording. Read `sync_status` (pending, synced, needs_review)
+and `omi_id` on the record. Use the exact returned local content for
+revisions. Do not resubmit queued or ambiguous records. For review states,
+inspect upstream Omi and reconcile before making another revision. The outbox
+bounds outstanding records to 256; after definite rate limits it follows the
+shared cooldown, with up to eight retries within 24 hours. An unknown POST
+or interrupted in-flight job is retained as needs_review, not replayed blindly.
+
+With primary mode enabled, search_memories, get_memories and get_memory_history
+read the private bridge projection, including pending accepted writes. Lists
+exclude superseded revisions; history retains them and labels missing older
+pre-migration history. Pass `live: true` to those tools for upstream Omi reads
+and historical verification. Native Omi captures and conversations remain
+separate upstream data, not silently copied into the private journal. D1
+includes the latest accepted bridge writes, not necessarily every direct
+native Omi change. No changes to privacy, source or credential checks.
+A D1 failure rejects the local write before the journal transaction commits;
+an upstream failure cannot silently erase a locally accepted record.
+
+Rate limits are still enforced on physical upstream calls, not ordinary local
+D1 reads/writes. The conservative shared 108/hour memory read and write
+budgets, 24/minute create burst, and 12/hour batch cap remain below Omi's
+published base developer limits; actual 429 Retry-After is respected.
+The main improvement is reducing upstream calls, not circumventing rate
+limits. Explicit live reads and periodic upstream reconciliation still
+consume upstream budget. A 6-hour snapshot refresh retains prior data if
+coverage is incomplete.
+
+For rollback, preserve the database and coordinator. Do not simply turn off
+primary mode after accepting local writes: first drain or reconcile pending
+local outbox records and retain the stable-ID journal.
